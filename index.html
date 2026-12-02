@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Registrar Academy Viva Recorder</title>
+  <style>
+    :root{font:18px/1.5 system-ui,sans-serif;color:#173338;background:#eef4f2}
+    body{max-width:760px;margin:32px auto;padding:0 16px}
+    main{background:#fff;border:1px solid #d4dedb;border-radius:20px;padding:28px;box-shadow:0 8px 28px #17333812}
+    h1{font-size:1.55rem;margin:0 0 10px}p{margin:10px 0}
+    button{border:0;border-radius:10px;padding:14px 20px;background:#006b5b;color:#fff;font:700 1rem system-ui;cursor:pointer}
+    button:disabled{opacity:.55;cursor:wait}.muted{color:#526a6b}.status{min-height:2em;color:#006b5b}
+    .question{padding:16px;border-radius:12px;background:#f1f7f5;margin:18px 0;font-weight:600}
+    .clock{font-size:1.4rem;font-variant-numeric:tabular-nums}
+  </style>
+</head>
+<body>
+<main>
+  <h1>Registrar Academy · Viva</h1>
+  <p id="intro" class="muted">This page records your spoken answers for the 5-minute practice. Use your device’s speaker and microphone; headphones are not required.</p>
+  <div id="question" class="question" hidden></div>
+  <p id="clock" class="clock" hidden>5:00</p>
+  <p id="status" class="status" role="status">Waiting for the Viva station to connect…</p>
+  <button id="start" hidden>Allow microphone and start Viva</button>
+</main>
+<script>
+(() => {
+  const parent = window.opener;
+  const $ = id => document.getElementById(id);
+  let prompts = [], stream, recorder, startedAt = 0, timer, ticker, clips = [], slotIndex = 0;
+  const send = (type, extra={}) => parent && parent.postMessage({channel:'registrar-viva-recorder',type,...extra}, '*');
+  function stopTracks(){ if(stream) stream.getTracks().forEach(track=>track.stop()); stream=null; }
+  function showClock(){
+    const remaining=Math.max(0,300000-(performance.now()-startedAt));
+    const seconds=Math.ceil(remaining/1000);
+    $('clock').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+    return remaining;
+  }
+  function finish(){
+    clearTimeout(timer); clearInterval(ticker); speechSynthesis.cancel(); stopTracks();
+    if(clips.length!==10 || clips.some(blob=>!blob || !blob.size)){
+      $('status').textContent='Recording was interrupted. Return to the Registrar Academy tab and restart the station.';
+      send('error',{message:'The 10 answer recordings were not completed.'}); return;
+    }
+    $('status').textContent='Recordings complete. Sending answers back for marking…';
+    send('clips',{clips});
+  }
+  function recordSlot(index){
+    if(index>=10 || showClock()<=0){finish();return;}
+    slotIndex=index;
+    const stem=prompts[index];
+    $('question').hidden=false;
+    $('question').textContent='Question '+(index+1)+' of 10: '+stem;
+    $('status').textContent='Listen to the question, then answer aloud. This slot ends after 30 seconds.';
+    const chunks=[];
+    try { recorder=new MediaRecorder(stream,{audioBitsPerSecond:64000}); }
+    catch(error){finish();send('error',{message:'This browser cannot record audio in the selected format.'});return;}
+    recorder.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
+    recorder.onerror=()=>{clearTimeout(timer);stopTracks();send('error',{message:'Audio recording failed. Please restart the Viva station.'});};
+    recorder.onstop=()=>{
+      clips.push(new Blob(chunks,{type:recorder.mimeType||chunks[0]?.type||'audio/webm'}));
+      if(index===9 || showClock()<=0) finish();
+      else recordSlot(index+1);
+    };
+    recorder.start(1000);
+    const utterance=new SpeechSynthesisUtterance(stem);
+    utterance.lang='en-GB';
+    const tracks=stream.getAudioTracks();
+    let unmuteTimer;
+    const unmute=()=>{clearTimeout(unmuteTimer);tracks.forEach(track=>track.enabled=true);};
+    utterance.onstart=()=>{tracks.forEach(track=>track.enabled=false);unmuteTimer=setTimeout(unmute,12000);};
+    utterance.onend=unmute;
+    utterance.onerror=event=>{if(!['canceled','interrupted'].includes(event.error)){unmute();$('status').textContent='Read the question shown above and answer aloud.';}};
+    speechSynthesis.speak(utterance);
+    timer=setTimeout(()=>{
+      unmute(); utterance.onstart=utterance.onend=utterance.onerror=null;
+      speechSynthesis.cancel();
+      if(recorder?.state==='recording') recorder.stop();
+    },Math.max(0,startedAt+(index+1)*30000-performance.now()));
+  }
+  async function begin(){
+    $('start').disabled=true;
+    try{
+      if(!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder || !window.speechSynthesis) throw new Error('This browser does not support microphone recording.');
+      stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+      $('start').hidden=true; $('intro').textContent='The 5-minute session has started. Keep this tab open while you answer.';
+      send('started'); startedAt=performance.now();
+      ticker=setInterval(showClock,250); recordSlot(0);
+    }catch(error){
+      $('start').disabled=false;
+      $('status').textContent=error.name==='NotAllowedError'||error.name==='SecurityError'
+        ? 'Microphone permission was denied. Use the site icon beside the address bar to allow the microphone, then try again.'
+        : (error.message||'Could not start microphone recording. Check the microphone and try again.');
+      send('error',{message:$('status').textContent});
+    }
+  }
+  window.addEventListener('message',event=>{
+    if(event.source!==parent || event.data?.channel!=='registrar-viva-recorder') return;
+    if(event.data.type==='init'){
+      prompts=Array.isArray(event.data.prompts)?event.data.prompts.slice(0,10):[];
+      if(prompts.length!==10 || prompts.some(item=>typeof item!=='string'||!item.trim())){
+        $('status').textContent='The station did not provide 10 valid questions.';send('error',{message:$('status').textContent});return;
+      }
+      $('intro').textContent='The 5-minute Viva will ask 10 questions. Use your device speaker and microphone; headphones are not required.';
+      $('status').textContent='When ready, start the Viva below and allow microphone access.';
+      $('start').hidden=false;
+    }
+  });
+  $('start').addEventListener('click',begin);
+  if(parent){
+    send('ready');
+    let attempts=0; const retry=setInterval(()=>{send('ready');if(++attempts>=20)clearInterval(retry);},500);
+  }else{$('status').textContent='Open this page from the Registrar Academy Viva station.';}
+})();
+</script>
+</body>
+</html>
