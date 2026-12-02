@@ -18,101 +18,103 @@
 <body>
 <main>
   <h1>Registrar Academy · Viva</h1>
-  <p id="intro" class="muted">This page records your spoken answers for the 5-minute practice. Use your device’s speaker and microphone; headphones are not required.</p>
+  <p id="intro" class="muted">This page records your spoken answers for this station. Use your device’s speaker and microphone; headphones are not required.</p>
   <div id="question" class="question" hidden></div>
   <p id="clock" class="clock" hidden>5:00</p>
   <p id="status" class="status" role="status">Waiting for the Viva station to connect…</p>
   <button id="start" hidden>Allow microphone and start Viva</button>
 </main>
+<p><meter id="level" hidden min="0" max="1" aria-label="Microphone input level"></meter></p>
+<button id="repeat" hidden>Repeat question</button>
+<button id="skip" hidden>Skip question</button>
 <script>
-(() => {
-  const parent = window.opener;
-  const $ = id => document.getElementById(id);
-  let prompts = [], stream, recorder, startedAt = 0, timer, ticker, clips = [], slotIndex = 0;
-  const send = (type, extra={}) => parent && parent.postMessage({channel:'registrar-viva-recorder',type,...extra}, '*');
-  function stopTracks(){ if(stream) stream.getTracks().forEach(track=>track.stop()); stream=null; }
-  function showClock(){
-    const remaining=Math.max(0,300000-(performance.now()-startedAt));
-    const seconds=Math.ceil(remaining/1000);
-    $('clock').textContent=Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
-    return remaining;
+const el=id=>document.getElementById(id);
+const academy=window.opener;
+let origin,questions,stream,context,analyser,samples,recorder,ticker,timer,deadline,index=0,voice,finished=false;
+const clips=[];
+function send(type,extra={}){
+  academy?.postMessage({channel:'registrar-viva-recorder',type,...extra},origin||'*');
+}
+function release(){
+  clearInterval(ticker);clearTimeout(timer);voice=null;window.speechSynthesis?.cancel();
+  stream?.getTracks().forEach(track=>track.stop());
+  if(context && context.state!=='closed')context.close().catch(()=>{});
+  ['level','repeat','skip'].forEach(id=>el(id).hidden=true);
+}
+function fail(message){
+  if(finished)return;
+  finished=true;release();el('status').textContent=message;send('error',{message});
+}
+function tick(){
+  const left=Math.max(0,Math.ceil((deadline-performance.now())/1000));
+  el('clock').textContent=left+' seconds left in this part';
+  if(analyser){
+    analyser.getByteTimeDomainData(samples);
+    let peak=0;for(const sample of samples)peak=Math.max(peak,Math.abs(sample-128)/128);
+    el('level').value=Math.min(1,peak*3);
   }
-  function finish(){
-    clearTimeout(timer); clearInterval(ticker); speechSynthesis.cancel(); stopTracks();
-    if(clips.length!==10 || clips.some(blob=>!blob || !blob.size)){
-      $('status').textContent='Recording was interrupted. Return to the Registrar Academy tab and restart the station.';
-      send('error',{message:'The 10 answer recordings were not completed.'}); return;
-    }
-    $('status').textContent='Recordings complete. Sending answers back for marking…';
+}
+function speak(){
+  voice=null;window.speechSynthesis?.cancel();
+  const track=stream.getAudioTracks()[0];
+  if(!window.speechSynthesis){track.enabled=true;el('status').textContent='Recording — read the question and answer aloud.';return;}
+  const current=new SpeechSynthesisUtterance(questions[index].stem);
+  voice=current;current.lang='en-GB';track.enabled=false;
+  el('status').textContent='Reading the question · microphone paused';
+  current.onend=current.onerror=()=>{
+    if(voice!==current)return;
+    track.enabled=true;el('status').textContent='● Recording your answer';
+  };
+  speechSynthesis.speak(current);
+}
+function slot(){
+  const part=questions[index],chunks=[];let skipped=false,ending=false;
+  el('question').hidden=false;el('question').textContent='Part '+(index+1)+' of '+questions.length+' · '+part.stem;
+  el('repeat').hidden=!window.speechSynthesis;el('skip').hidden=false;
+  recorder=new MediaRecorder(stream,{audioBitsPerSecond:64000});
+  recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+  recorder.onerror=()=>fail('Recording failed. Reopen the station and try again.');
+  recorder.onstop=()=>{
+    if(finished)return;
+    const blob=new Blob(chunks,{type:recorder.mimeType});
+    if(!skipped&&!blob.size){fail('No audio was captured. Reopen the station and try again.');return;}
+    clips.push(skipped?null:blob);
+    if(++index<questions.length){try{slot()}catch(e){fail(e.message)}return;}
+    finished=true;release();el('clock').textContent='Station complete';
+    el('status').textContent='Return to the Academy tab and select Submit for marking.';
     send('clips',{clips});
+  };
+  function advance(skip){
+    if(ending||finished)return;ending=true;skipped=skip;
+    clearTimeout(timer);voice=null;window.speechSynthesis?.cancel();
+    el('repeat').hidden=el('skip').hidden=true;
+    recorder.stop();
   }
-  function recordSlot(index){
-    if(index>=10 || showClock()<=0){finish();return;}
-    slotIndex=index;
-    const stem=prompts[index];
-    $('question').hidden=false;
-    $('question').textContent='Question '+(index+1)+' of 10: '+stem;
-    $('status').textContent='Listen to the question, then answer aloud. This slot ends after 30 seconds.';
-    const chunks=[];
-    try { recorder=new MediaRecorder(stream,{audioBitsPerSecond:64000}); }
-    catch(error){finish();send('error',{message:'This browser cannot record audio in the selected format.'});return;}
-    recorder.ondataavailable=e=>{if(e.data?.size)chunks.push(e.data);};
-    recorder.onerror=()=>{clearTimeout(timer);stopTracks();send('error',{message:'Audio recording failed. Please restart the Viva station.'});};
-    recorder.onstop=()=>{
-      clips.push(new Blob(chunks,{type:recorder.mimeType||chunks[0]?.type||'audio/webm'}));
-      if(index===9 || showClock()<=0) finish();
-      else recordSlot(index+1);
-    };
-    recorder.start(1000);
-    const utterance=new SpeechSynthesisUtterance(stem);
-    utterance.lang='en-GB';
-    const tracks=stream.getAudioTracks();
-    let unmuteTimer;
-    const unmute=()=>{clearTimeout(unmuteTimer);tracks.forEach(track=>track.enabled=true);};
-    utterance.onstart=()=>{tracks.forEach(track=>track.enabled=false);unmuteTimer=setTimeout(unmute,12000);};
-    utterance.onend=unmute;
-    utterance.onerror=event=>{if(!['canceled','interrupted'].includes(event.error)){unmute();$('status').textContent='Read the question shown above and answer aloud.';}};
-    speechSynthesis.speak(utterance);
-    timer=setTimeout(()=>{
-      unmute(); utterance.onstart=utterance.onend=utterance.onerror=null;
-      speechSynthesis.cancel();
-      if(recorder?.state==='recording') recorder.stop();
-    },Math.max(0,startedAt+(index+1)*30000-performance.now()));
-  }
-  async function begin(){
-    $('start').disabled=true;
-    try{
-      if(!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder || !window.speechSynthesis) throw new Error('This browser does not support microphone recording.');
-      stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
-      $('start').hidden=true; $('intro').textContent='The 5-minute session has started. Keep this tab open while you answer.';
-      send('started'); startedAt=performance.now();
-      ticker=setInterval(showClock,250); recordSlot(0);
-    }catch(error){
-      $('start').disabled=false;
-      $('status').textContent=error.name==='NotAllowedError'||error.name==='SecurityError'
-        ? 'Microphone permission was denied. Use the site icon beside the address bar to allow the microphone, then try again.'
-        : (error.message||'Could not start microphone recording. Check the microphone and try again.');
-      send('error',{message:$('status').textContent});
-    }
-  }
-  window.addEventListener('message',event=>{
-    if(event.source!==parent || event.data?.channel!=='registrar-viva-recorder') return;
-    if(event.data.type==='init'){
-      prompts=Array.isArray(event.data.prompts)?event.data.prompts.slice(0,10):[];
-      if(prompts.length!==10 || prompts.some(item=>typeof item!=='string'||!item.trim())){
-        $('status').textContent='The station did not provide 10 valid questions.';send('error',{message:$('status').textContent});return;
-      }
-      $('intro').textContent='The 5-minute Viva will ask 10 questions. Use your device speaker and microphone; headphones are not required.';
-      $('status').textContent='When ready, start the Viva below and allow microphone access.';
-      $('start').hidden=false;
-    }
-  });
-  $('start').addEventListener('click',begin);
-  if(parent){
-    send('ready');
-    let attempts=0; const retry=setInterval(()=>{send('ready');if(++attempts>=20)clearInterval(retry);},500);
-  }else{$('status').textContent='Open this page from the Registrar Academy Viva station.';}
-})();
-</script>
-</body>
-</html>
+  el('skip').onclick=()=>advance(true);
+  el('repeat').onclick=speak;
+  recorder.start();deadline=Math.min(stationEnd,performance.now()+part.seconds*1000);
+  tick();timer=setTimeout(()=>advance(false),Math.max(0,deadline-performance.now()));speak();
+}
+let stationEnd;
+el('start').onclick=async()=>{
+  el('start').disabled=true;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+    const Audio=window.AudioContext||window.webkitAudioContext;
+    if(Audio){context=new Audio();await context.resume();analyser=context.createAnalyser();context.createMediaStreamSource(stream).connect(analyser);samples=new Uint8Array(analyser.fftSize);el('level').hidden=false;}
+    el('start').hidden=true;el('clock').hidden=false;
+    stationEnd=performance.now()+1000*questions.reduce((sum,q)=>sum+q.seconds,0);
+    send('started');slot();ticker=setInterval(tick,100);
+  }catch(e){fail('Could not start recording: '+e.message+'. Reopen the station to retry.');}
+};
+window.addEventListener('message',e=>{
+  if(!academy||e.source!==academy||origin||!/^https:\/\/(?:[a-z0-9-]+\.)*(?:googleusercontent\.com|script\.google\.com)$/.test(e.origin)||e.data?.channel!=='registrar-viva-recorder'||e.data.type!=='init')return;
+  const parts=e.data.prompts;
+  if(!Array.isArray(parts)||!parts.length||parts.some(q=>!q?.stem||!Number.isInteger(q.seconds)||q.seconds<1)||parts.reduce((sum,q)=>sum+q.seconds,0)>300)return;
+  origin=e.origin;questions=parts;
+  el('status').textContent='Start when ready. Repeat uses the current part’s time. Skipping gives this part zero marks.';
+  el('start').hidden=false;
+});
+if(academy)send('ready');else el('status').textContent='Open this recorder from your Academy station.';
+window.addEventListener('pagehide',release);
+</script></body></html>
