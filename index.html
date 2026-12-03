@@ -21,25 +21,31 @@
   <p id="intro" class="muted">This page records your spoken answers for this station. Use your device’s speaker and microphone; headphones are not required.</p>
   <div id="question" class="question" hidden></div>
   <p id="clock" class="clock" hidden>5:00</p>
+  <p id="transcript" aria-live="off"></p>
   <p id="status" class="status" role="status">Waiting for the Viva station to connect…</p>
   <button id="start" hidden>Allow microphone and start Viva</button>
 </main>
 <p><meter id="level" hidden min="0" max="1" aria-label="Microphone input level"></meter></p>
 <button id="repeat" hidden>Repeat question</button>
+<button id="next" hidden>Finish answer &amp; Next question</button>
 <button id="skip" hidden>Skip question</button>
 <script>
 const el=id=>document.getElementById(id);
 const academy=window.opener;
 let origin,questions,stream,context,analyser,samples,recorder,ticker,timer,deadline,index=0,voice,finished=false;
-const clips=[];
+const clips=[],transcripts=[];
+const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
+let recognition=null, listening=false, finalText="", interimText="", recognitionError="";
+function stopSpeech(){listening=false; if(recognition){try{recognition.stop()}catch{}}}
+function startSpeech(){if(!Recognition)return; listening=true; const r=new Recognition(); recognition=r; r.lang="en-GB";r.continuous=true;r.interimResults=true; r.onresult=e=>{if(recognition!==r)return;interimText="";for(let i=e.resultIndex;i<e.results.length;i++){const t=e.results[i][0].transcript;if(e.results[i].isFinal)finalText+=t+" ";else interimText+=t;}el("transcript").textContent=finalText+interimText;};r.onerror=e=>{recognitionError=e.error;if(e.error!=="no-speech")listening=false;};r.onend=()=>{if(recognition===r&&listening){try{r.start()}catch{}}};try{r.start()}catch(e){recognitionError=e.message;}}
 function send(type,extra={}){
   academy?.postMessage({channel:'registrar-viva-recorder',type,...extra},origin||'*');
 }
 function release(){
-  clearInterval(ticker);clearTimeout(timer);voice=null;window.speechSynthesis?.cancel();
+  stopSpeech();clearInterval(ticker);clearTimeout(timer);voice=null;window.speechSynthesis?.cancel();
   stream?.getTracks().forEach(track=>track.stop());
   if(context && context.state!=='closed')context.close().catch(()=>{});
-  ['level','repeat','skip'].forEach(id=>el(id).hidden=true);
+  ['level','repeat','skip','next'].forEach(id=>el(id).hidden=true);
 }
 function fail(message){
   if(finished)return;
@@ -55,22 +61,23 @@ function tick(){
   }
 }
 function speak(){
-  voice=null;window.speechSynthesis?.cancel();
+  stopSpeech();voice=null;window.speechSynthesis?.cancel();
   const track=stream.getAudioTracks()[0];
-  if(!window.speechSynthesis){track.enabled=true;el('status').textContent='Recording — read the question and answer aloud.';return;}
+  if(!window.speechSynthesis){track.enabled=true;startSpeech();el('status').textContent='Recording — read the question and answer aloud.';return;}
   const current=new SpeechSynthesisUtterance(questions[index].stem);
   voice=current;current.lang='en-GB';track.enabled=false;
   el('status').textContent='Reading the question · microphone paused';
   current.onend=current.onerror=()=>{
     if(voice!==current)return;
-    track.enabled=true;el('status').textContent='● Recording your answer';
+    track.enabled=true;startSpeech();el('status').textContent='● Recording your answer';
   };
   speechSynthesis.speak(current);
 }
 function slot(){
+  finalText="";interimText="";recognitionError="";el("transcript").textContent="";
   const part=questions[index],chunks=[];let skipped=false,ending=false;
   el('question').hidden=false;el('question').textContent='Part '+(index+1)+' of '+questions.length+' · '+part.stem;
-  el('repeat').hidden=!window.speechSynthesis;el('skip').hidden=false;
+  el('repeat').hidden=!window.speechSynthesis;el('skip').hidden=false;el('next').hidden=false;el('next').textContent=index===questions.length-1?'Finish answer & Submit station':'Finish answer & Next question';
   recorder=new MediaRecorder(stream,{audioBitsPerSecond:64000});
   recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
   recorder.onerror=()=>fail('Recording failed. Reopen the station and try again.');
@@ -78,25 +85,27 @@ function slot(){
     if(finished)return;
     const blob=new Blob(chunks,{type:recorder.mimeType});
     if(!skipped&&!blob.size){fail('No audio was captured. Reopen the station and try again.');return;}
-    clips.push(skipped?null:blob);
+    clips.push(skipped?null:blob);transcripts.push(skipped?null:(finalText+interimText).trim());
     if(++index<questions.length){try{slot()}catch(e){fail(e.message)}return;}
     finished=true;release();el('clock').textContent='Station complete';
     el('status').textContent='Return to the Academy tab and select Submit for marking.';
-    send('clips',{clips});
+    send('clips',{clips,transcripts});
   };
   function advance(skip){
     if(ending||finished)return;ending=true;skipped=skip;
     clearTimeout(timer);voice=null;window.speechSynthesis?.cancel();
-    el('repeat').hidden=el('skip').hidden=true;
-    recorder.stop();
+    el('repeat').hidden=el('skip').hidden=el('next').hidden=true;
+    stopSpeech();setTimeout(()=>{if(recorder.state!=="inactive")recorder.stop();},450);
   }
   el('skip').onclick=()=>advance(true);
+  el('next').onclick=()=>advance(false);
   el('repeat').onclick=speak;
   recorder.start();deadline=Math.min(stationEnd,performance.now()+part.seconds*1000);
   tick();timer=setTimeout(()=>advance(false),Math.max(0,deadline-performance.now()));speak();
 }
 let stationEnd;
 el('start').onclick=async()=>{
+  if(!Recognition){el("status").textContent="Automatic speech recognition is unavailable in this browser. Try Chrome or Edge with microphone access.";return;}
   el('start').disabled=true;
   try{
     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
