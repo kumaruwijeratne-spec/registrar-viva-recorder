@@ -70,12 +70,6 @@ function speak(){
 function slot(){
   const part=questions[index],chunks=[];let skipped=false,ending=false;
   el('question').hidden=false;el('question').textContent='Part '+(index+1)+' of '+questions.length+' · '+part.stem;
-  for(const src of part.images||[]){
-    if(typeof src!=='string'||!src.startsWith('data:image/jpeg;base64,')) continue;
-    const image=new Image();image.alt='Question photo';image.src=src;
-    image.style.cssText='display:block;max-width:100%;height:auto;margin:8px 0';
-    el('question').append(image);
-  }
   el('repeat').hidden=!window.speechSynthesis;el('skip').hidden=false;
   recorder=new MediaRecorder(stream,{audioBitsPerSecond:64000});
   recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
